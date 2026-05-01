@@ -1,0 +1,10 @@
+{
+  "name": "akl-estimate",
+  "version": "1.0.0",
+  "description": "AKL Estimate — 견적서 관리",
+  "scripts": {
+    "start": "node /home/kimjin/freelang-v11/bootstrap.js run app/server.fl"
+  },
+  "author": "Jindol Kim",
+  "license": "MIT"
+}
