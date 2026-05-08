@@ -1,64 +1,78 @@
 ;; akl-estimate — 견적서 관리 서비스
 ;; FreeLang v11 | Port: 39012
-;; DB: KimDB (http://localhost:40000/api/c/)
-;; Auth: akl-api Bearer (http://localhost:39000/api/auth/userinfo)
+;; DB: SQLite (./data/estimate.db) — KimDB 제거 (P0-1 마이그레이션 2026-05-07)
 
 (define PORT 39012)
-(define KIMDB "http://localhost:40000/api/c")
 (define AUTH_URL "http://localhost:39000/api/auth/userinfo")
 (define SERVICE_NAME "akl-estimate")
 
-;; ── 감사 로그 ────────────────────────────────────────────────────
+;; ── SQLite DB 초기화 ─────────────────────────────────────────────
+(define DB_PATH "./data/estimate.db")
 
+(db-create DB_PATH
+  "CREATE TABLE IF NOT EXISTS estimates (
+    id         TEXT PRIMARY KEY,
+    data       TEXT NOT NULL,
+    created_at TEXT DEFAULT (datetime('now'))
+  )")
+
+;; ── DB 헬퍼 ─────────────────────────────────────────────────────
+(defn db-get-all []
+  (let [[$rows (db-query DB_PATH "SELECT id, data FROM estimates ORDER BY created_at DESC" [])]]
+    (map (fn [$r] (json-parse (get $r "data"))) $rows)))
+
+(defn db-get-by-user [$uid]
+  (let [[$rows (db-query DB_PATH
+          "SELECT id, data FROM estimates WHERE json_extract(data, '$.userId') = ? ORDER BY created_at DESC"
+          [$uid])]]
+    (map (fn [$r] (json-parse (get $r "data"))) $rows)))
+
+(defn db-get-by-id [$eid]
+  (let [[$rows (db-query DB_PATH
+          "SELECT id, data FROM estimates WHERE id = ?"
+          [$eid])]]
+    (if (> (length $rows) 0)
+      (json-parse (get (first $rows) "data"))
+      nil)))
+
+(defn db-upsert [$est]
+  (db-exec DB_PATH
+    "INSERT OR REPLACE INTO estimates (id, data) VALUES (?, ?)"
+    [(get $est "estimateId") (json-stringify $est)]))
+
+(defn db-delete [$eid]
+  (db-exec DB_PATH "DELETE FROM estimates WHERE id = ?" [$eid]))
+
+;; ── 응답 헬퍼 ───────────────────────────────────────────────────
+(defn res-ok [$data]
+  (server-json {:success true :data $data}))
+
+(defn res-err [$status $msg]
+  (server-status $status {:success false :error $msg}))
+
+;; ── 인증 ────────────────────────────────────────────────────────
+(defn get-uid [$req]
+  (let [[$auth (server-req-header $req "authorization")]]
+    (if (or (nil? $auth) (< (length $auth) 8))
+      nil
+      (let [[$token (substring $auth 7 (length $auth))]
+            [$res (http-get-bearer AUTH_URL $token)]
+            [$body (json-parse (get $res "body"))]]
+        (if (get $body "success")
+          (get (get $body "data") "userId")
+          nil)))))
+
+;; ── 감사 로그 ────────────────────────────────────────────────────
 (defn log-audit [$uid $action $resource $detail]
-  (http_post "http://localhost:39006/api/audit/internal/log"
-    (json_stringify {:_serviceKey "akl-service-2026"
+  (http-post "http://localhost:39006/api/audit/internal/log"
+    (json-stringify {:_serviceKey "akl-service-2026"
                      :_serviceId  SERVICE_NAME
                      :actorId     $uid
                      :action      $action
                      :resource    $resource
                      :detail      $detail})))
 
-;; ── KimDB 헬퍼 ──────────────────────────────────────────────────
-
-(defn db-get [$col]
-  (let [[$res (http_get (str KIMDB "/" $col))]
-        [$body (json_parse (get $res "body"))]]
-    (or (get $body "data") [])))
-
-(defn db-post [$col $item]
-  (http_post (str KIMDB "/" $col)
-    (json_stringify {:data $item})))
-
-(defn dedupe [$items $key]
-  (let [[$m (reduce
-              (fn [$acc $item] (assoc $acc (get $item $key) $item))
-              {} $items)]]
-    (map (fn [$e] (get $e 1)) (map_entries $m))))
-
-;; ── 응답 헬퍼 ───────────────────────────────────────────────────
-
-(defn res-ok [$data]
-  (server_json {:success true :data $data}))
-
-(defn res-err [$status $msg]
-  (server_status $status {:success false :error $msg}))
-
-;; ── 인증 ────────────────────────────────────────────────────────
-
-(defn get-uid [$req]
-  (let [[$auth (server_req_header $req "authorization")]]
-    (if (or (nil? $auth) (< (length $auth) 8))
-      nil
-      (let [[$token (substring $auth 7 (length $auth))]
-            [$res (http_get_bearer AUTH_URL $token)]
-            [$body (json_parse (get $res "body"))]]
-        (if (get $body "success")
-          (get (get $body "data") "userId")
-          nil)))))
-
 ;; ── 견적 계산 ───────────────────────────────────────────────────
-
 (defn calc-estimate [$items $tax-rate]
   (let [[$subtotal (reduce
                      (fn [$acc $item]
@@ -73,15 +87,16 @@
 
 ;; GET /health
 (defn handle-health [$req]
-  (server_json {:service "akl-estimate" :status "ok" :version "1.0.0"}))
+  (server-json {:service "akl-estimate" :status "ok" :version "2.0.0" :db "sqlite"}))
 
 ;; GET /api/estimates
 (defn handle-list [$req]
   (let [[$uid (get-uid $req)]]
     (if (nil? $uid)
       (res-err 401 "인증이 필요합니다")
-      (let [[$all (dedupe (db-get "akl_estimates") "estimateId")]
-            [$mine (filter (fn [$e] (= (get $e "userId") $uid)) $all)]]
+      (let [[$mine (filter
+                     (fn [$e] (not (= (get $e "status") "deleted")))
+                     (db-get-by-user $uid))]]
         (res-ok $mine)))))
 
 ;; POST /api/estimates
@@ -89,12 +104,12 @@
   (let [[$uid (get-uid $req)]]
     (if (nil? $uid)
       (res-err 401 "인증이 필요합니다")
-      (let [[$body (json_parse (server_req_body $req))]
+      (let [[$body (json-parse (server-req-body $req))]
             [$items (or (get $body "items") [])]
             [$tax-rate (or (get $body "taxRate") 10)]
             [$calc (calc-estimate $items $tax-rate)]
             [$est (assoc $body
-                    "estimateId" (str "est-" (now_ms))
+                    "estimateId" (str "est-" (now-ms))
                     "userId" $uid
                     "items" $items
                     "taxRate" $tax-rate
@@ -102,23 +117,22 @@
                     "tax" (get $calc "tax")
                     "total" (get $calc "total")
                     "status" "draft"
-                    "createdAt" (now_iso)
-                    "updatedAt" (now_iso))]]
-        (db-post "akl_estimates" $est)
+                    "createdAt" (now-iso)
+                    "updatedAt" (now-iso))]]
+        (db-upsert $est)
         (log-audit $uid "create" (str "estimate/" (get $est "estimateId")) (str "견적 생성: " (or (get $body "title") "")))
         (res-ok $est)))))
-
 
 ;; GET /api/estimates/:id
 (defn handle-get [$req]
   (let [[$uid (get-uid $req)]]
     (if (nil? $uid)
       (res-err 401 "인증이 필요합니다")
-      (let [[$eid (server_req_param $req "id")]
-            [$all (dedupe (db-get "akl_estimates") "estimateId")]
-            [$est (first (filter (fn [$e] (= (get $e "estimateId") $eid)) $all))]]
+      (let [[$eid (server-req-param $req "id")]
+            [$est (db-get-by-id $eid)]]
         (cond
           [(nil? $est) (res-err 404 "견적서를 찾을 수 없습니다")]
+          [(= (get $est "status") "deleted") (res-err 404 "견적서를 찾을 수 없습니다")]
           [true (res-ok $est)])))))
 
 ;; PUT /api/estimates/:id
@@ -126,41 +140,43 @@
   (let [[$uid (get-uid $req)]]
     (if (nil? $uid)
       (res-err 401 "인증이 필요합니다")
-      (let [[$eid (server_req_param $req "id")]
-            [$body (json_parse (server_req_body $req))]
-            [$items (or (get $body "items") [])]
-            [$tax-rate (or (get $body "taxRate") 10)]
-            [$calc (calc-estimate $items $tax-rate)]
-            [$updated (assoc $body
-                        "estimateId" $eid
-                        "userId" $uid
-                        "items" $items
-                        "taxRate" $tax-rate
-                        "subtotal" (get $calc "subtotal")
-                        "tax" (get $calc "tax")
-                        "total" (get $calc "total")
-                        "updatedAt" (now_iso))]]
-        (db-post "akl_estimates" $updated)
-        (log-audit $uid "update" (str "estimate/" $eid) "견적 수정")
-        (res-ok $updated)))))
-
+      (let [[$eid (server-req-param $req "id")]
+            [$est (db-get-by-id $eid)]]
+        (cond
+          [(nil? $est) (res-err 404 "견적서를 찾을 수 없습니다")]
+          [(not (= (get $est "userId") $uid)) (res-err 403 "권한이 없습니다")]
+          [true
+            (let [[$body (json-parse (server-req-body $req))]
+                  [$items (or (get $body "items") (get $est "items") [])]
+                  [$tax-rate (or (get $body "taxRate") (get $est "taxRate") 10)]
+                  [$calc (calc-estimate $items $tax-rate)]
+                  [$updated (assoc $est
+                              "items" $items
+                              "taxRate" $tax-rate
+                              "subtotal" (get $calc "subtotal")
+                              "tax" (get $calc "tax")
+                              "total" (get $calc "total")
+                              "title" (or (get $body "title") (get $est "title"))
+                              "updatedAt" (now-iso))]]
+              (db-upsert $updated)
+              (log-audit $uid "update" (str "estimate/" $eid) "견적 수정")
+              (res-ok $updated))])))))
 
 ;; PUT /api/estimates/:id/status
 (defn handle-status [$req]
   (let [[$uid (get-uid $req)]]
     (if (nil? $uid)
       (res-err 401 "인증이 필요합니다")
-      (let [[$eid (server_req_param $req "id")]
-            [$body (json_parse (server_req_body $req))]
+      (let [[$eid (server-req-param $req "id")]
+            [$body (json-parse (server-req-body $req))]
             [$new-status (get $body "status")]
-            [$all (dedupe (db-get "akl_estimates") "estimateId")]
-            [$est (first (filter (fn [$e] (= (get $e "estimateId") $eid)) $all))]]
+            [$est (db-get-by-id $eid)]]
         (cond
           [(nil? $est) (res-err 404 "견적서를 찾을 수 없습니다")]
           [(nil? $new-status) (res-err 400 "status 필드가 필요합니다")]
           [true
-            (let [[$updated (assoc $est "status" $new-status "updatedAt" (now_iso))]]
-              (db-post "akl_estimates" $updated)
+            (let [[$updated (assoc $est "status" $new-status "updatedAt" (now-iso))]]
+              (db-upsert $updated)
               (log-audit $uid "update" (str "estimate/" $eid) (str "상태 변경: " $new-status))
               (res-ok $updated))])))))
 
@@ -169,28 +185,25 @@
   (let [[$uid (get-uid $req)]]
     (if (nil? $uid)
       (res-err 401 "인증이 필요합니다")
-      (let [[$eid (server_req_param $req "id")]
-            [$all (dedupe (db-get "akl_estimates") "estimateId")]
-            [$est (first (filter (fn [$e] (= (get $e "estimateId") $eid)) $all))]]
+      (let [[$eid (server-req-param $req "id")]
+            [$est (db-get-by-id $eid)]]
         (cond
           [(nil? $est) (res-err 404 "견적서를 찾을 수 없습니다")]
           [(not (= (get $est "userId") $uid)) (res-err 403 "권한이 없습니다")]
           [true
-            (let [[$deleted (assoc $est "status" "deleted" "deletedAt" (now_iso))]]
-              (db-post "akl_estimates" $deleted)
-              (log-audit $uid "delete" (str "estimate/" $eid) "견적 삭제")
-              (res-ok {:message "삭제되었습니다"}))])))))
+            (db-delete $eid)
+            (log-audit $uid "delete" (str "estimate/" $eid) "견적 삭제")
+            (res-ok {:message "삭제되었습니다"})])))))
 
 ;; ── 라우트 등록 ──────────────────────────────────────────────────
+(server-get    "/"                           (fn [$req] (server-json {:service "akl-estimate" :version "2.0.0" :db "sqlite" :status "ok"})))
+(server-get    "/health"                     "handle-health")
+(server-get    "/api/estimates"              "handle-list")
+(server-post   "/api/estimates"              "handle-create")
+(server-get    "/api/estimates/:id"          "handle-get")
+(server-put    "/api/estimates/:id"          "handle-update")
+(server-put    "/api/estimates/:id/status"   "handle-status")
+(server-delete "/api/estimates/:id"          "handle-delete")
 
-(server_get  "/health"                  "handle-health")
-(server_get  "/api/estimates"           "handle-list")
-(server_post "/api/estimates"           "handle-create")
-(server_get  "/api/estimates/:id"       "handle-get")
-(server_put  "/api/estimates/:id"       "handle-update")
-(server_put  "/api/estimates/:id/status" "handle-status")
-(server_delete "/api/estimates/:id"     "handle-delete")
-
-(println (str "[akl-estimate] port=" PORT))
-(server_get "/" (fn [$req] (server_json {:service "akl-estimate" :version "1.0.0" :description "견적 및 단가 마스터" :status "ok"})))
-(server_start PORT)
+(println (str "[akl-estimate] port=" PORT " db=sqlite"))
+(server-start PORT)
