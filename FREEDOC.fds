@@ -1,20 +1,25 @@
 FREEDOC {
-  version: 1
-  spec: "2026-05"
+  version: 2
+  entry: app/server.fl
 }
-
 IDENTITY {
-  what: akl-estimate
-  domain: akl-platform
-  lang: nodejs
+  what: akl_estimate
+  domain: akl_platform
+  lang: freelang_v11
+  purpose: quotation_management
 }
-
 POSITION {
-  status: in_progress
-  current: production
+  status: done
+  stage: "production"
+  current: estimate_pdf_approval
+  next: [auto_invoice, e_signature]
+  note: "견적서 관리. 작성·승인·PDF·발송. port 39012"
 }
-
 MAP {
-  entry: index.js
+  entry: app/server.fl
+  lib: ../akl-lib
 }
-
+FIXED {
+  port: 39012
+  db: sqlite
+}
